@@ -6,8 +6,7 @@ tool that's better than anything on the market: put a whole rig's worth of virtu
 fixtures on one RS485 bus, behave (and misbehave) like real hardware, and measure exactly how
 a controller — specifically LuxDMX's ESP32-S3 — copes.
 
-> Prototyping now, built as a real product. Lives in this `dmx-analyzer/` subfolder so it can be pulled
-> out into its own repo later.
+> Prototyping now, built as a real product. This is its own repository (extracted from the LuxDMX tree).
 
 ## Why RP2350
 PIO gives exact 250 kBaud break / MAB / turnaround (and can mangle it on demand), which an MCU
@@ -19,6 +18,11 @@ radio drives the web UI and the eventual RDM-over-network work.
 - MAX3485 (3.3 V) half-duplex RS485 transceiver:
   - `GP0` → RO (RX)   `GP1` → DI (TX)   `GP2` → DE+RE (low = receive)
   - A/B on the bus with the DUT, common DMX ground, 120 Ω termination.
+- Analog bus probe: `BUS_A → A1 (GP41)`, `BUS_B → A0 (GP40)` via 2:1 dividers; firmware computes `A1 - A0` = A−B.
+- Optional analyzer taps: `GP5` = UART1 RX (ground-truth framing detector, wire DUT TX/RX-side signal),
+  `GP13` = UART0 RX (reply-capture tap from the controller's RDM-reply RX pin). **The carrier PCB does
+  not route GP5/GP13** — fly-wire them to the Pico header (pins 7 and 17) + common ground if you need
+  those analyzer features.
 - The transceiver's RO/DI can be wired either way — auto-detect is on the roadmap (see below).
 
 ## Web UI (WiFi)
@@ -35,41 +39,50 @@ The sim serves a self-contained dashboard — no internet needed, styling is emb
   log you can record and download), **Fixtures** (table + bulk generate), **RDM Monitor** (discovery-tree
   log + found devices), **Analyzer** (DMX framing-error counter + refresh/slots/break, Swisson-style, plus
   RDM integrity + E1.11/E1.20 reference), **Stress/Fuzz** (fault injection), **Settings** (turnaround, count, WiFi).
-- JSON API: `GET /api/status|/api/metrics|/api/fixtures|/api/log|/api/dmx|/api/capture|/api/wifi`, `POST /api/config|/api/unmute|/api/fuzz|/api/analyzer/reset|/api/wifi|/api/wifi/forget`.
+- JSON API: `GET /api/status|/api/metrics|/api/fixtures|/api/log|/api/dmx|/api/capture|/api/wifi|/api/diag`, `POST /api/config|/api/unmute|/api/discover|/api/fuzz|/api/analyzer/reset|/api/wifi|/api/wifi/forget`.
   - `/api/dmx` = the last complete frame (start code, channel count, refresh, framing, hex of the values).
   - `/api/capture?since=<seq>` = decoded packet log since a cursor (DMX markers + every RDM request/response), newest-only so nothing repeats.
   - `/api/wifi` GET = current mode/SSID/IP; POST `{ssid,pass}` saves + reboots; `/api/wifi/forget` clears creds.
+  - **POST requests require header `X-Requested-With: dmx-analyzer`** (lightweight CSRF guard; the bundled UI sends it automatically). Example: `curl -H 'X-Requested-With: dmx-analyzer' -X POST http://192.168.42.1/api/analyzer/reset`.
+  - **Security note:** the HTTP API has no authentication and the access-point password is fixed/public. Run it on an isolated bench network only; WiFi credentials are stored in plaintext EEPROM.
 - WiFi runs on core 0; the RDM engine runs on core 1 with its own PIO state machines (claimed before
   the radio inits), so the web UI never disturbs RDM timing — verified on hardware.
 
 ## Console (USB serial, 115200, one command per line)
 ```
-t<us>   responder turnaround delay (E1.20 window 176..2000 us)
-f<n>    active fixture count (1..200), regenerates the virtual bus
+t<us>   responder turnaround delay (E1.20 window 176..2000 us; accepted 100..3000 for fuzzing)
+f<n>    active fixture count (1..200), regenerates the virtual bus (spread UIDs)
 r       un-mute all fixtures      v  toggle per-DUB depth trace     ?  status
 m       metrics (reAsk, resp, rdmReq, badCsum, rxStall, muted)
 a       DMX analyzer stats (framing errors / refresh / slots / break);  ar  resets the window
+u / ur  ground-truth UART stats; ur also resets the window
+l       toggle listen-only (decode/count, never drive the bus)
+d       toggle wiring-check LED diagnostic mode (solid=clean, blink=noise)
+w       WiFi scan + STA reconnect diagnostic
 ```
+Fuzz injection (drop %, late turnaround, bad checksum, flaky mute, runt break, baud drift) is controlled
+through the web Stress tab / `POST /api/fuzz`, not the serial console.
 The sim auto-reports each discovery sweep: `[disc#N] discovered X/Y (…missed) responses=… S3-dropped-replies=… turnaround=…`.
 
 ## Status
 - **M0** bring-up (USB, activity LED) — **done**
 - **M1.1** PIO DMX receive (channel-accurate) — **done**
 - **M1.2** decode RDM requests (custom PIO RX + message-length framing) — **done**, verified on wire
-- **M1.3** reply within the turnaround: DISC_UNIQUE_BRANCH response + DISC_MUTE ACK — **done**
+- **M1.3** reply within the turnaround: DISC_UNIQUE_BRANCH response + DISC_MUTE / unicast DISC_UN_MUTE ACK — **done**
 - **M2** many fixtures + real binary-search discovery — **working** (controller walks a deep tree
   and discovers virtual fixtures). Crowded-bus reliability: **root-caused** to ~30% RDM *request*
   corruption at the half-duplex turnarounds (the S3 catches our *responses* fine). See below.
 - **M3** GET/SET PID set (DEVICE_INFO, SOFTWARE_VERSION_LABEL, DEVICE_MODEL_DESCRIPTION,
   MANUFACTURER_LABEL, SUPPORTED_PARAMETERS, DMX_START_ADDRESS, IDENTIFY_DEVICE; NACK others) — **done**
-- **M4** fault injection (drop % of replies, late turnaround, corrupt checksum, flaky mute) — **core done**,
-  wired to the web Stress tab; more quirks (runt breaks, baud drift) on the list
+- **M4** fault injection (drop % of replies, late turnaround, corrupt checksum, flaky mute, runt break,
+  baud drift) — **done**, wired to the web Stress tab / `/api/fuzz`
 - **M6** WiFi AP + self-contained web UI + JSON API — **done**, RDM-timing-safe (verified on hardware)
 - **DMX framing-error analyzer (issue #64)** — the sim now counts DMX framing errors on the wire like
   a Swisson tester (dedicated pio1 SM samples 8 data + stop bit; break/frame from the inter-slot gap).
   Built to test the "core-separation" fix for [#64](https://github.com/tombueng/LuxDMX/issues/64) —
-  **firmware + rig done**, A/B measurement is the next bench step. See `docs/ISSUE_64_CORE_SEPARATION.md`.
-- **Reliability investigation** — `docs/RDM_S3_RX_RELIABILITY.md`. Headline:
+  **firmware + rig done**, A/B measurement is the next bench step. (Detailed investigation notes were
+  kept locally and are not tracked in this repo.)
+- **Reliability investigation** (notes kept locally, not tracked in this repo). Headline:
   **no S3 RDM-RX bug** (the S3 catches its responses, reAsk ≈ 0). ~30% of requests arrive corrupt at
   the sim = **~9% rig physical layer** (bias present, controller reset both ruled out) + **~21% the
   sim's own half-duplex turnaround**. To close: logic-analyzer capture (S3 serial = COM5) + a real
@@ -79,7 +92,7 @@ The sim auto-reports each discovery sweep: `[disc#N] discovered X/Y (…missed) 
 - **Close the reliability finding**: logic-analyzer capture of a turnaround; add fail-safe bias and
   re-run the crowded-bus sweep; also re-check the physical RS485 wiring.
 - **M5** bus-load model + DMX latency/refresh/flicker meter (how much does RDM traffic hurt DMX?).
-- **M4+** more fuzz quirks: runt/short breaks, baud drift, preamble-length variation, NACK storms.
+- **M4+** more fuzz quirks: preamble-length variation, NACK storms.
 - **M7** RDM over Art-Net (ArtRdm) / sACN (E1.31 level + E1.33).
 - **Analyzer** standalone DMX/RDM analyzer product (same PIO capture + PSRAM ring buffer core).
 - **Web UI next**: per-fixture inline edit, sensor sim, timing-scope (µs break/MAB/turnaround view),
@@ -117,6 +130,9 @@ Bench RDM testers today are either expensive closed boxes or a USB dongle + PC a
 pio run -e pico_plus_2w -t upload      # auto-resets into BOOTSEL
 ```
 Serial console 115200 (assert DTR — the RP2350 USB CDC gates output on it).
+
+Web UI: edit `web/index.html`, then run `python3 gen_web.py` to regenerate `src/web_index.h`
+(CI checks that the generated header matches the HTML byte-for-byte).
 
 
 ---

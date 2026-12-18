@@ -6,6 +6,8 @@ src/wifi_secrets.h
 
 # PlatformIO build output
 .pio/
+__pycache__/
+*.pyc
 
 # VS Code Local History (this is a nested git repo — never track it)
 hardware/.history/

@@ -7,10 +7,14 @@ purpose. You do the placement and routing in KiCad; the ratsnest shows every
 connection so you can't miswire it.
 
 Reduced part set (per user): NO external-5V input, NO LEDs, NO decoupling caps,
-NO 120R termination, NO XLR, NO TVS. Kept: the module sockets, both MAX485s
-(cross-wired), the W5500, the EN / 5V-source / W5500-3V3 jumpers, the bias +
-ADC-divider resistors (THT leaded, hand-swappable), the measurement + logic-analyzer
-headers, and a 3-pin screw terminal (A / B / GND) for the DMX bus breakout.
+NO 120R termination, NO XLR, NO TVS. Kept: the module sockets, both 3.3V RS485
+transceivers (MAX3485, cross-wired), the W5500, the bias + ADC-divider resistors
+(THT leaded, hand-swappable), the measurement + logic-analyzer headers, and a
+3-pin screw terminal (A / B / GND) for the DMX bus breakout.
+
+NOTE: this overwrites test_rig.kicad_pcb with a staged/unrouted board. It refuses
+to run if the existing board has routed copper, unless FORCE=1 is set.
+Set KICAD_FP_DIR to your KiCad footprints dir if autodetect misses it.
 
 Run with KiCad's bundled python:
     "/c/Program Files/KiCad/10.0/bin/python.exe" build_test_rig.py
@@ -23,7 +27,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BOARD = os.path.join(HERE, "test_rig.kicad_pcb")
 PRO   = os.path.join(HERE, "test_rig.kicad_pro")
 NETDOC = os.path.join(HERE, "test_rig_netlist.txt")
-FPDIR = r"C:\Program Files\KiCad\10.0\share\kicad\footprints"
+
+def find_fp_dir():
+    env = os.environ.get("KICAD_FP_DIR")
+    if env and os.path.isdir(env):
+        return env
+    for c in (
+        r"C:\Program Files\KiCad\10.0\share\kicad\footprints",
+        r"C:\Program Files\KiCad\9.0\share\kicad\footprints",
+        "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints",
+        "/usr/share/kicad/footprints",
+        "/usr/local/share/kicad/footprints",
+    ):
+        if os.path.isdir(c):
+            return c
+    raise SystemExit("footprint dir not found - set $KICAD_FP_DIR to .../share/kicad/footprints")
+
+FPDIR = find_fp_dir()
 
 NC = None  # a pad that stays unconnected (module pin we don't use)
 
@@ -64,7 +84,7 @@ add("J_PICOB", PS, "PinSocket_1x20_P2.54mm_Vertical", {
 # pin order runs bottom->top on the physical module: pad1 is GND (top of socket), pad5 EN.
 add("J_485A_L", PS, "PinSocket_1x05_P2.54mm_Vertical", {
     1:"GND", 2:"SIM_TX", 3:"SIM_RX", 4:"+3V3_SIM", 5:"SIM_EN",
-}, value="MAX485 SIM (L)")
+}, value="MAX3485 SIM (L)")
 add("J_485A_R", PS, "PinSocket_1x05_P2.54mm_Vertical", {
     1:NC, 2:"BUS_B", 3:"BUS_A", 4:"GND", 5:NC,
 }, value="MAX485 SIM A/B (R)")
@@ -75,7 +95,7 @@ add("J_485B_R", PS, "PinSocket_1x05_P2.54mm_Vertical", {
 }, value="MAX485 S3 A/B (R)")
 add("J_485B_L", PS, "PinSocket_1x05_P2.54mm_Vertical", {
     1:"GND", 2:"S3_DMX_TX", 3:"S3_DMX_RX", 4:"+3V3_S3", 5:"S3_DMX_EN",
-}, value="MAX485 S3 (L)")
+}, value="MAX3485 S3 (L)")
 
 # ==== DUT node: ESP32-S3-DevKitC-1 ========================================
 # Left header J1 (all signals we use). pad k = J1 pin k (top->bottom).
@@ -191,7 +211,7 @@ def main():
 
     fps = {}
     for ref, c in COMPONENTS.items():
-        fp = pcbnew.FootprintLoad(FPDIR + "\\" + c["lib"] + ".pretty", c["fp"])
+        fp = pcbnew.FootprintLoad(os.path.join(FPDIR, c["lib"] + ".pretty"), c["fp"])
         if fp is None:
             raise SystemExit(f"footprint not found: {c['lib']}:{c['fp']}")
         fp.SetReference(ref); fp.SetValue(c["value"])
@@ -260,6 +280,15 @@ def main():
     t.SetTextThickness(MM(0.2))
     b.Add(t)
 
+    if os.path.exists(BOARD) and os.environ.get("FORCE") != "1":
+        try:
+            existing = open(BOARD, encoding="utf-8", errors="replace").read()
+        except Exception:
+            existing = ""
+        if "(segment" in existing or "(via" in existing:
+            raise SystemExit(
+                f"ABORT: {BOARD} already contains routed copper - refusing to overwrite it. "
+                "Back it up or set FORCE=1 to replace it with an unrouted staged board.")
     pcbnew.SaveBoard(BOARD, b)
     print(f"saved {BOARD}: {len(fps)} footprints, {len(nets)} nets (staged, unrouted)")
 

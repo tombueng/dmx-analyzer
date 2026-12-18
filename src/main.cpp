@@ -23,6 +23,7 @@
 //   a       DMX analyzer stats (framing errors / refresh / break, Swisson-style); ar = reset window
 // -----------------------------------------------------------------------------
 #include <Arduino.h>
+#include <string.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <EEPROM.h>
@@ -31,6 +32,7 @@
 #include "hardware/gpio.h"
 #include "hardware/uart.h"
 #include "hardware/dma.h"
+#include "hardware/sync.h"
 #include "dmxrdm_rx.pio.h"
 #include "dmxrdm_tx.pio.h"
 #include "dmxa_rx.pio.h"
@@ -74,6 +76,8 @@ static volatile uint8_t  g_fuzzDrop = 0;        // drop this % of responses
 static volatile bool     g_fuzzLate = false;    // answer near the 2 ms limit
 static volatile bool     g_fuzzBadCsum = false; // occasionally corrupt our checksum
 static volatile bool     g_fuzzMute = false;    // sometimes ignore DISC_MUTE
+static volatile bool     g_fuzzRunt = false;    // sometimes send a runt (too-short) break
+static volatile bool     g_fuzzBaud = false;    // sometimes drift the TX baud rate a few percent
 static uint32_t g_rng = 0x9E3779B1;
 static inline uint32_t rng() { g_rng ^= g_rng<<13; g_rng ^= g_rng>>17; g_rng ^= g_rng<<5; return g_rng; }
 static inline bool chance(uint8_t pct) { return pct && (rng()%100) < pct; }
@@ -163,10 +167,17 @@ static bool isBroadcast(const uint8_t* u) { for (int i=0;i<6;i++) if (u[i]!=0xFF
 
 // Spread UIDs across the device-id space (Knuth multiplicative hash is a bijection, so
 // every fixture is unique) so the controller's binary search is realistic, not trivial.
-static void genFixtures(int n) {
+static volatile bool g_configBusy = false;             // core 0 regenerating g_fix[] (core 1 skips RDM)
+static void genFixtures(int n, const char* pattern = "spread") {
   if (n < 1) n = 1; if (n > MAXFIX) n = MAXFIX;
+  g_configBusy = true; __dmb();
+  const bool seq = pattern && strcmp(pattern, "sequential") == 0;
+  const bool clu = pattern && strcmp(pattern, "cluster") == 0;
   for (int i = 0; i < n; i++) {
-    uint32_t h = (uint32_t)(i + 1) * 2654435761u;
+    uint32_t h;
+    if (seq)      h = (uint32_t)(i + 1);                                          // sequential
+    else if (clu) h = ((uint32_t)(i / 8) << 16) | (uint32_t)(i % 8) | 0x01000000u; // clusters of 8
+    else          h = (uint32_t)(i + 1) * 2654435761u;                            // spread (default)
     if (h == 0xFFFFFFFFu) h = 0xFFFFFFFEu;               // avoid manufacturer-broadcast dev id
     g_fix[i].uid[0] = 0x4C; g_fix[i].uid[1] = 0x58;      // manufacturer "LX"
     g_fix[i].uid[2] = h >> 24; g_fix[i].uid[3] = h >> 16; g_fix[i].uid[4] = h >> 8; g_fix[i].uid[5] = h;
@@ -187,6 +198,7 @@ static void genFixtures(int n) {
     g_fix[i].muted = false; g_fix[i].identify = false;
   }
   g_fixCount = n;
+  __dmb(); g_configBusy = false;
 }
 
 // Drift every fixture's sensors around their nominal once a second, tracking min/max (and
@@ -226,7 +238,8 @@ static volatile uint8_t  g_ctrlUid[6] = {0};
 static volatile bool     g_verbose = false;
 static volatile bool     g_listenOnly = false;   // decode+count but never transmit (isolate sim TX)
 static volatile bool     g_diagMode = false;     // wiring-check: LED reflects idle-bus RX noise
-// Analog bus probe: tap A->A0(GP40) and B->A1(GP41) each via a 2:1 divider (line-10k-pin-10k-GND).
+// Analog bus probe: tap A->A1(GP41/A1) and B->A0(GP40/A0) each via a 2:1 divider (line-10k-pin-10k-GND).
+// (Matches hardware/build_test_rig.py: BUS_A -> SIM_A1, BUS_B -> SIM_A0.)
 static const float       ADC_DIVIDER = 2.0f;      // undo the /2 hardware divider in software
 static volatile int      g_vdiff = 0, g_vpp = 0;  // A-B idle level and noise, in mV (actual line)
 // --- DMX line analyzer (issue #64): count framing errors like a Swisson tester --------------------
@@ -490,7 +503,7 @@ static void measureLines() {
   const int N = 500;
   long sum = 0; int mn = 32767, mx = -32768;
   for (int i = 0; i < N; i++) {
-    const int d = analogRead(A0) - analogRead(A1);     // raw 12-bit counts, A minus B
+    const int d = analogRead(A1) - analogRead(A0);     // raw 12-bit counts, A minus B (A->A1, B->A0)
     sum += d; if (d < mn) mn = d; if (d > mx) mx = d;
   }
   const float k = (3300.0f / 4095.0f) * ADC_DIVIDER;   // counts -> mV at the actual line
@@ -502,6 +515,7 @@ static void measureLines() {
 static PIO g_pio = pio0;
 static const int RX_SM = 0, TX_SM = 1;
 static uint g_rxOff = 0, g_txOff = 0;
+static float g_txClkDiv = 0.0f;                 // nominal TX clkdiv (250 kBaud 8x oversample)
 // The DMX analyzer lives on its OWN PIO block (pio1) so its extra SM + program never crowds the
 // RDM RX/TX or the CYW43 radio's SM out of pio0's 32-instruction / 4-SM budget.
 static PIO g_anPio = pio1;
@@ -640,11 +654,23 @@ static void txBytes(const uint8_t* buf, int n) {
   busy_wait_us(14);            // >2 stop-bit times of margin before releasing DE
 }
 static void sendBreak() {
+  uint32_t brk = BREAK_US;
+  if (g_fuzzRunt && chance(30)) brk = 50 + (rng() % 30);   // fault injection: 50..79 us runt break
   gpio_set_function(RS485_TX, GPIO_FUNC_SIO);
   gpio_set_dir(RS485_TX, true);
-  gpio_put(RS485_TX, 0); busy_wait_us(BREAK_US);
+  gpio_put(RS485_TX, 0); busy_wait_us(brk);
   gpio_put(RS485_TX, 1); busy_wait_us(MAB_US);
   pio_gpio_init(g_pio, RS485_TX);
+}
+// Fault injection: temporarily drift the TX baud rate by up to +/-3% for one reply.
+static inline void txBaudDriftBegin(bool enable) {
+  if (enable && g_txClkDiv > 0) {
+    const float drift = 0.97f + (rng() % 61) / 1000.0f;   // 0.97 .. 1.03
+    pio_sm_set_clkdiv(g_pio, TX_SM, g_txClkDiv * drift);
+  }
+}
+static inline void txBaudDriftEnd(bool enable) {
+  if (enable && g_txClkDiv > 0) pio_sm_set_clkdiv(g_pio, TX_SM, g_txClkDiv);
 }
 
 // DISC_UNIQUE_BRANCH reply (no break): preamble + delimiter + 12 EUID + 4 checksum bytes.
@@ -659,7 +685,10 @@ static void sendDiscResponse(const Fixture* fx) {
   r[k++] = (cs>>8)|0xAA; r[k++] = (cs>>8)|0x55; r[k++] = (cs&0xFF)|0xAA; r[k++] = (cs&0xFF)|0x55;
   if (g_fuzzBadCsum && chance(20)) r[23] ^= 0xFF;      // fault injection: corrupt the checksum
   snapTxReply(r, 24);
+  const bool drift = g_fuzzBaud && chance(50);
+  txBaudDriftBegin(drift);
   deTx(); busy_wait_us(replyDelay()); txBytes(r, 24); deRx();
+  txBaudDriftEnd(drift);
   if (!g_rcDisable) rcAfterReply();                     // capture what the controller received
   pio_sm_clear_fifos(g_pio, RX_SM);   // clearing works; SM disable/restart (rxReset) intermittently kills RX
 }
@@ -668,8 +697,9 @@ static void sendDiscResponse(const Fixture* fx) {
 static void sendRdmResponse(const uint8_t* ctrlUid, const Fixture* fx, uint8_t tn,
                             uint8_t respType, uint8_t cc, uint16_t pid, const uint8_t* pd, uint8_t pdl) {
   if (g_listenOnly) return;
+  if (pdl > 54) pdl = 54;                        // 24 hdr + pdl + 2 csum must fit p[80]
   capPush(2, cc, pid, fx->uid, ctrlUid, pd, pdl, pdl, respType == RESP_NACK ? 2 : 0);
-  uint8_t p[64];
+  uint8_t p[80];
   p[0]=RDM_SC; p[1]=RDM_SUB_SC; p[2]=24+pdl;
   for (int i=0;i<6;i++) p[3+i]=ctrlUid[i];
   for (int i=0;i<6;i++) p[9+i]=fx->uid[i];
@@ -679,7 +709,10 @@ static void sendRdmResponse(const uint8_t* ctrlUid, const Fixture* fx, uint8_t t
   uint16_t cs=0; const int ml=24+pdl; for (int i=0;i<ml;i++) cs+=p[i];
   p[ml]=cs>>8; p[ml+1]=cs&0xFF;
   snapTxReply(p, ml+2);
+  const bool drift = g_fuzzBaud && chance(50);
+  txBaudDriftBegin(drift);
   deTx(); busy_wait_us(replyDelay()); sendBreak(); txBytes(p, ml+2); deRx();
+  txBaudDriftEnd(drift);
   if (!g_rcDisable) rcAfterReply();                     // capture what the controller received
   pio_sm_clear_fifos(g_pio, RX_SM);
 }
@@ -763,7 +796,7 @@ static void handleGetSet(const uint8_t* f, uint8_t cc, uint16_t pid, Fixture* fx
         if (sn >= p.sensorCount) { sendNack(ctrl, fx, tn, respCc, pid, NR_DATA_OUT_OF_RANGE); return; }
         const SensorDef& sd = p.sensors[sn];
         int16_t nlo = sd.nominal - sd.swing, nhi = sd.nominal + sd.swing;
-        uint8_t d[40]; int k=0;
+        uint8_t d[45]; int k=0;
         d[k++]=sn;                                              // sensor number
         d[k++]=sd.type;                                         // type
         d[k++]=sd.unit;                                         // unit
@@ -773,7 +806,7 @@ static void handleGetSet(const uint8_t* f, uint8_t cc, uint16_t pid, Fixture* fx
         d[k++]=nlo>>8;     d[k++]=(uint8_t)nlo;                 // normal min
         d[k++]=nhi>>8;     d[k++]=(uint8_t)nhi;                 // normal max
         d[k++]=0x03;                                            // supports lowest/highest + recorded
-        const char* s = sd.desc; int n=0; while (s[n] && k<40){ d[k++]=s[n]; n++; }
+        const char* s = sd.desc; int n=0; while (s[n] && k<45){ d[k++]=s[n]; n++; }  // desc <= 32 chars
         sendRdmResponse(ctrl, fx, tn, RESP_ACK, respCc, pid, d, k); return;
       }
       case PID_SENSOR_VALUE: {
@@ -822,6 +855,7 @@ static void handleGetSet(const uint8_t* f, uint8_t cc, uint16_t pid, Fixture* fx
 
 static void handleRdm(const uint8_t* f, int n) {
   if (f[1] != RDM_SUB_SC) return;
+  if (g_configBusy) return;                       // fixtures being regenerated on core 0
   const uint8_t  cc  = f[20];
   const uint16_t pid = ((uint16_t)f[21]<<8) | f[22];
   for (int i=0;i<6;i++) g_ctrlUid[i] = f[9+i];
@@ -866,7 +900,13 @@ static void handleRdm(const uint8_t* f, int n) {
         for (int i=0;i<nf;i++) g_fix[i].muted = false;
         // A broadcast un-mute begins a discovery sweep -> arm per-discovery tracking.
         g_discActive = true; g_discResp = 0; g_discReAsk = 0; g_discSeq++; g_havePrev = false;
-      } else for (int i=0;i<nf;i++) if (uidcmp(g_fix[i].uid, dst)==0) { g_fix[i].muted = false; break; }
+      } else for (int i=0;i<nf;i++) if (uidcmp(g_fix[i].uid, dst)==0) {
+        g_fix[i].muted = false;
+        static const uint8_t ctrlField[2] = {0, 0};   // un-mute-response control field
+        // E1.20: unicast DISC_UN_MUTE must be acknowledged; broadcast stays silent.
+        sendRdmResponse((const uint8_t*)g_ctrlUid, &g_fix[i], f[15], RESP_ACK, CC_DISC_RESP, PID_DISC_UN_MUTE, ctrlField, 2);
+        break;
+      }
     }
   } else if (cc == CC_GET || cc == CC_SET) {
     const uint8_t* dst = &f[3];
@@ -901,7 +941,8 @@ static void setupPio() {
   sm_config_set_out_pins(&tc, RS485_TX, 1);
   sm_config_set_sideset_pins(&tc, RS485_TX);
   sm_config_set_out_shift(&tc, true, false, 8);
-  sm_config_set_clkdiv(&tc, (float)clock_get_hz(clk_sys) / (250000.0f * 8.0f));
+  g_txClkDiv = (float)clock_get_hz(clk_sys) / (250000.0f * 8.0f);
+  sm_config_set_clkdiv(&tc, g_txClkDiv);
   pio_gpio_init(g_pio, RS485_TX);
   pio_sm_set_consecutive_pindirs(g_pio, TX_SM, RS485_TX, 1, true);
   pio_sm_init(g_pio, TX_SM, txOff, &tc);
@@ -1051,14 +1092,41 @@ static long jsonNum(const String& b, const char* key) {
   k = b.indexOf(':', k); if (k < 0) return -1;
   return atol(b.c_str() + k + 1);
 }
-// Minimal JSON string extractor (no escape handling -- fine for SSID/password entry).
+// Minimal JSON string extractor with basic \" \\ \n \r \t unescaping.
 static String jsonStr(const String& b, const char* key) {
   int k = b.indexOf(String("\"") + key + "\""); if (k < 0) return "";
   k = b.indexOf(':', k); if (k < 0) return "";
   const int q1 = b.indexOf('"', k + 1); if (q1 < 0) return "";
-  const int q2 = b.indexOf('"', q1 + 1); if (q2 < 0) return "";
-  return b.substring(q1 + 1, q2);
+  // Walk to the closing quote, honouring backslash escapes.
+  String out; int i = q1 + 1;
+  for (; i < (int)b.length(); i++) {
+    char c = b[i];
+    if (c == '"') break;
+    if (c == '\\' && i + 1 < (int)b.length()) {
+      const char n = b[++i];
+      out += (n == 'n') ? '\n' : (n == 'r') ? '\r' : (n == 't') ? '\t' : n;
+    } else out += c;
+  }
+  if (i >= (int)b.length()) return "";
+  return out;
 }
+// Escape a string for embedding inside JSON (quotes, backslashes, control chars).
+static String jsonEsc(const String& s) {
+  String o; o.reserve(s.length() + 8);
+  for (int i = 0; i < (int)s.length(); i++) {
+    const uint8_t c = (uint8_t)s[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
+    else if (c == '\n') o += "\\n";
+    else if (c == '\r') o += "\\r";
+    else if (c == '\t') o += "\\t";
+    else if (c < 0x20) { char h[8]; snprintf(h, sizeof(h), "\\u%04X", c); o += h; }
+    else o += (char)c;
+  }
+  return o;
+}
+// Minimal CSRF guard for state-changing POSTs: the bundled UI sends this header.
+static bool postAllowed() { return g_web.header("X-Requested-With") == "dmx-analyzer"; }
+static void postForbidden() { g_web.send(403, "application/json", "{\"ok\":false,\"err\":\"missing X-Requested-With header\"}"); }
 // WiFi credential persistence (EEPROM = one flash sector on the RP2350).
 static void wifiLoad() {
   EEPROM.begin(256);
@@ -1087,7 +1155,7 @@ static void handleStatus() {
   j += "\"fw\":\"sim-1.0\",\"up\":\"" + String(up) + "\",";
   const bool sta = (WiFi.status() == WL_CONNECTED);
   j += "\"heap\":" + String(rp2040.getFreeHeap()) + ",";
-  j += "\"wifi\":\"" + String(sta ? STA_SSID : AP_SSID) + "\",";
+  j += "\"wifi\":\"" + jsonEsc(sta ? STA_SSID : AP_SSID) + "\",";
   j += "\"ip\":\"" + (sta ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) + "\",";
   j += "\"bus\":{\"state\":\"" + String(busActive()?"active":"idle") + "\"},";
   j += "\"fixtures\":" + String(g_fixCount) + ",\"discovered\":" + String(mutedCount()) + ",";
@@ -1136,23 +1204,34 @@ static void handleFixtures() {
       g_fix[i].uid[0],g_fix[i].uid[1],g_fix[i].uid[2],g_fix[i].uid[3],g_fix[i].uid[4],g_fix[i].uid[5]);
     j += "{\"idx\":" + String(i) + ",\"uid\":\"" + uid + "\",\"address\":" + String(g_fix[i].address);
     j += ",\"footprint\":" + String(g_fix[i].footprint) + ",\"persCur\":" + String(g_fix[i].persCur);
-    j += ",\"persCount\":" + String(g_fix[i].persCount) + ",\"model\":\"" + g_fix[i].model + "\",\"muted\":";
+    j += ",\"persCount\":" + String(g_fix[i].persCount) + ",\"model\":\"" + jsonEsc(g_fix[i].model) + "\",\"muted\":";
     j += String(g_fix[i].muted?"true":"false") + ",\"identify\":" + String(g_fix[i].identify?"true":"false") + "}";
   }
   j += "]";
   g_web.send(200, "application/json", j);
 }
 static void handleConfig() {
+  if (!postAllowed()) { postForbidden(); return; }
   const String b = g_web.arg("plain");
   const long t = jsonNum(b, "turnaround"), f = jsonNum(b, "fixtures");
   if (t >= 100 && t <= 3000) g_turnaround = t;
   if (b.indexOf("\"verbose\":true") >= 0) g_verbose = true;
   else if (b.indexOf("\"verbose\":false") >= 0) g_verbose = false;
-  if (f >= 1 && f <= MAXFIX) genFixtures(f);
+  if (f >= 1 && f <= MAXFIX) {
+    const String pat = jsonStr(b, "pattern");
+    genFixtures((int)f, pat.length() ? pat.c_str() : "spread");
+  }
   g_web.send(200, "application/json", "{\"ok\":true}");
 }
-static void handleUnmute()   { for (int i=0;i<g_fixCount;i++) g_fix[i].muted=false; g_web.send(200,"application/json","{\"ok\":true}"); }
-static void handleAnReset()  { anReset(); g_web.send(200,"application/json","{\"ok\":true}"); }
+static void handleUnmute()   {
+  if (!postAllowed()) { postForbidden(); return; }
+  for (int i=0;i<g_fixCount;i++) g_fix[i].muted=false;
+  g_web.send(200,"application/json","{\"ok\":true}");
+}
+static void handleAnReset()  {
+  if (!postAllowed()) { postForbidden(); return; }
+  anReset(); g_web.send(200,"application/json","{\"ok\":true}");
+}
 // DIAG: toggle reply-capture / analog sampler at runtime to isolate what starves the analyzer.
 //   /api/diag?rc=0|1&ml=0|1   (1 = DISABLE that subsystem). Returns current flag state.
 static void handleDiag() {
@@ -1168,7 +1247,10 @@ static void handleDiag() {
     String("{\"rcDisable\":") + (g_rcDisable?"true":"false") + ",\"mlDisable\":" + (g_mlDisable?"true":"false")
     + ",\"gp0_hi\":" + hi + ",\"gp0_n\":" + N + ",\"de\":" + de + "}");
 }
-static void handleDiscover() { g_web.send(200,"application/json","{\"ok\":true,\"note\":\"the controller triggers its own discovery\"}"); }
+static void handleDiscover() {
+  if (!postAllowed()) { postForbidden(); return; }
+  g_web.send(200,"application/json","{\"ok\":true,\"note\":\"the controller triggers its own discovery\"}");
+}
 static void handleLog() {
   String j = "["; const uint16_t head = g_evHead; int start = (int)head - 40; if (start < 0) start = 0;
   for (int i = start; i < (int)head; i++) {
@@ -1179,13 +1261,17 @@ static void handleLog() {
   g_web.send(200, "application/json", j);
 }
 static void handleFuzz() {
+  if (!postAllowed()) { postForbidden(); return; }
   const String b = g_web.arg("plain");
   const long drop = jsonNum(b, "drop");
   if (drop >= 0 && drop <= 100) g_fuzzDrop = (uint8_t)drop;
   g_fuzzLate    = b.indexOf("\"late\":true")    >= 0;
   g_fuzzBadCsum = b.indexOf("\"badcsum\":true") >= 0;
   g_fuzzMute    = b.indexOf("\"mute\":true")    >= 0;
-  Serial.printf("[fuzz] drop=%u%% late=%d badcsum=%d mute=%d\n", g_fuzzDrop, g_fuzzLate, g_fuzzBadCsum, g_fuzzMute);
+  g_fuzzRunt    = b.indexOf("\"runt\":true")    >= 0;
+  g_fuzzBaud    = b.indexOf("\"baud\":true")    >= 0;
+  Serial.printf("[fuzz] drop=%u%% late=%d badcsum=%d mute=%d runt=%d baud=%d\n",
+    g_fuzzDrop, g_fuzzLate, g_fuzzBadCsum, g_fuzzMute, g_fuzzRunt, g_fuzzBaud);
   g_web.send(200, "application/json", "{\"ok\":true}");
 }
 static String uidHex(const volatile uint8_t* u) {
@@ -1234,13 +1320,14 @@ static void handleCapture() {
 }
 static void handleWifiGet() {
   const bool sta = (WiFi.status() == WL_CONNECTED);
-  String j = "{\"mode\":\"" + String(sta ? "sta" : "ap") + "\",\"ssid\":\"" + String(g_ssid) + "\",";
+  String j = "{\"mode\":\"" + String(sta ? "sta" : "ap") + "\",\"ssid\":\"" + jsonEsc(g_ssid) + "\",";
   j += "\"connected\":" + String(sta ? "true" : "false") + ",";
   j += "\"ip\":\"" + (sta ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) + "\",";
-  j += "\"ap\":\"" + String(AP_SSID) + "\"}";
+  j += "\"ap\":\"" + jsonEsc(AP_SSID) + "\"}";
   g_web.send(200, "application/json", j);
 }
 static void handleWifiPost() {
+  if (!postAllowed()) { postForbidden(); return; }
   const String b = g_web.arg("plain");
   const String ssid = jsonStr(b, "ssid"), pass = jsonStr(b, "pass");
   if (ssid.length() == 0) { g_web.send(400, "application/json", "{\"ok\":false,\"err\":\"ssid required\"}"); return; }
@@ -1250,12 +1337,14 @@ static void handleWifiPost() {
   g_rebootPending = true; g_rebootAtMs = millis() + 800;     // let the response flush, then reboot
 }
 static void handleWifiForget() {
+  if (!postAllowed()) { postForbidden(); return; }
   wifiForget();
   Serial.println("[wifi] credentials cleared, rebooting into AP mode");
   g_web.send(200, "application/json", "{\"ok\":true,\"reboot\":true}");
   g_rebootPending = true; g_rebootAtMs = millis() + 800;
 }
 static void setupWeb() {
+  g_web.collectHeaders(String("X-Requested-With"));   // required for g_web.header() to see the CSRF guard
   g_web.on("/", handleRoot);
   g_web.on("/api/status", handleStatus);
   g_web.on("/api/metrics", handleMetrics);
