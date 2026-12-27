@@ -64,7 +64,10 @@ add("J_PICOA", PS, "PinSocket_1x20_P2.54mm_Vertical", {
     2:"SIM_TX",   # pin2  GP1  -> MAX485#1 DI/TXD  (MCU TX)
     3:"GND",      # pin3  GND
     4:"SIM_EN",   # pin4  GP2  -> MAX485#1 DE+/RE  (direct)
-    8:"GND", 13:"GND", 18:"GND",
+    7:"GP5_TAP",  # pin7  GP5  -> UART1 RX analyzer tap (ground-truth framing detector)
+    8:"GND", 13:"GND",
+    17:"GP13_TAP",# pin17 GP13 -> UART0 RX analyzer tap (controller RDM-reply capture)
+    18:"GND",
 }, value="PIMORONI RP2350 SIM (L)")
 # Right socket = physical pins 21..40; pad k maps to pin (41-k) so pad1 == pin40 (top).
 add("J_PICOB", PS, "PinSocket_1x20_P2.54mm_Vertical", {
@@ -154,6 +157,13 @@ add("J_LA", PH, "PinHeader_2x08_P2.54mm_Vertical", {
     15:"S3_DMX_EN", 16:"GND",
 }, value="LOGIC-ANALYZER HDR")
 
+# ==== Analyzer tap header (rev B): RP2350 GP5 / GND / GP13 ===============
+# Firmware's optional analyzer inputs — rev A left these unrouted (fly-wire to
+# Pico pins 7 and 17); rev B routes them to a dedicated 3-pin header.
+add("J_AN", PH, "PinHeader_1x03_P2.54mm_Vertical", {
+    1:"GP5_TAP", 2:"GND", 3:"GP13_TAP",
+}, value="ANALYZER TAP: GP5 GND GP13")
+
 # ==== DMX bus breakout: 3-pin screw terminal (A / B / GND) ================
 add("J_TERM", "TerminalBlock_Phoenix",
     "TerminalBlock_Phoenix_MKDS-1,5-3_1x03_P5.00mm_Horizontal",
@@ -167,7 +177,7 @@ GROUPS = [
     ("modules",      ["J_PICOA", "J_PICOB", "J_S3A", "J_S3B"]),
     ("transceivers", ["J_485A_L", "J_485A_R", "J_485B_L", "J_485B_R", "J_W5500"]),
     ("resistors",    ["Rb1", "Rb2", "Rd1", "Rd2", "Rd3", "Rd4"]),
-    ("headers",      ["J_MEAS", "J_LA", "J_TERM"]),
+    ("headers",      ["J_MEAS", "J_LA", "J_AN", "J_TERM"]),
 ]
 # A module's two sockets MUST sit at the module's real header row spacing (an integer
 # number of 0.1" holes) or the module can't seat. partner -> (anchor, row spacing mm).

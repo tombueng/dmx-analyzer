@@ -20,9 +20,10 @@ radio drives the web UI and the eventual RDM-over-network work.
   - A/B on the bus with the DUT, common DMX ground, 120 Ω termination.
 - Analog bus probe: `BUS_A → A1 (GP41)`, `BUS_B → A0 (GP40)` via 2:1 dividers; firmware computes `A1 - A0` = A−B.
 - Optional analyzer taps: `GP5` = UART1 RX (ground-truth framing detector, wire DUT TX/RX-side signal),
-  `GP13` = UART0 RX (reply-capture tap from the controller's RDM-reply RX pin). **The carrier PCB does
-  not route GP5/GP13** — fly-wire them to the Pico header (pins 7 and 17) + common ground if you need
-  those analyzer features.
+  `GP13` = UART0 RX (reply-capture tap from the controller's RDM-reply RX pin). **The rev A carrier PCB
+  does not route GP5/GP13** — fly-wire them to the Pico header (pins 7 and 17) + common ground if you
+  need those analyzer features. The rev B generator (`hardware/build_test_rig.py`) routes them to a new
+  `J_AN` header (`GP5 / GND / GP13`); regenerate + route with KiCad to fabricate rev B.
 - The transceiver's RO/DI can be wired either way — auto-detect is on the roadmap (see below).
 
 ## Web UI (WiFi)

@@ -13,7 +13,7 @@ ratsnest shows every connection while you place, so it can't get miswired.
 | File | What it is |
 |---|---|
 | `build_test_rig.py` | Generates `test_rig.kicad_pcb` + `.kicad_pro` + `test_rig_netlist.txt` in a staged/unrouted grid. Refuses to overwrite a board that already has routed copper unless `FORCE=1`. Edit here for future revisions, not the routed board. |
-| `test_rig.kicad_pcb` | The board: 18 footprints, 20 nets, placed + routed (2 layers). |
+| `test_rig.kicad_pcb` | The board (rev A): 18 footprints, 20 nets, placed + routed (2 layers). |
 | `test_rig_netlist.txt` | Human-readable net list (ref.pad per net). Handy while routing. |
 | `route_test_rig.py` | Autoroute with Freerouting once you've placed the parts (reuses the jar + JDK25 in `../../hardware/tools`). Width via `FR2_TRACK` env (default 1.0mm; 1.5mm also routes). Forces the width in the exported DSN. |
 | `add_pin_silk.py` | Adds a function/GPIO silk label to every used pad on the placed board (1.0mm, offset ~5-6mm out). Run one footprint at a time in a fresh process (pcbnew's write path is flaky): `for r in J_PICOA J_PICOB ...; do python add_pin_silk.py $r; done`. |
@@ -51,7 +51,8 @@ B->GND at the sim node) and the 2:1 ADC dividers `Rd1..Rd4` (10k, BUS_A->A1, BUS
 
 Headers/connectors: measurement `J_MEAS` (`A B 3V3 GND 5V TX RX`), logic-analyzer
 `J_LA` (2x8, signal row + full GND row), and `J_TERM`, a 3-pin screw terminal
-(`A / B / GND`) for the DMX bus breakout.
+(`A / B / GND`) for the DMX bus breakout. **Rev B generator** also adds `J_AN`
+(3-pin: `GP5 / GND / GP13`) for the firmware's optional analyzer taps.
 
 **Left off** per request: external 5V input, power-good LEDs, decoupling caps, the
 120R terminators, all jumpers (EN direction, 5V source select, W5500 3V3 select), and
@@ -70,7 +71,9 @@ say the word if you want any of these back.
   (firmware computes `analogRead(A1) - analogRead(A0)` = A−B).
 - **Not routed on the PCB (rev A):** firmware's optional analyzer taps `GP5` (UART1 RX, ground-truth
   framing detector) and `GP13` (UART0 RX, reply-capture tap). Fly-wire them to Pico header pins 7 and 17
-  + common ground if you need those features.
+  + common ground if you need those features. `build_test_rig.py` now wires them on J_PICOA pads 7/17 to
+  a new `J_AN` header (`GP5 / GND / GP13`) — that is a **rev B** change: regenerate, place and route
+  the board with KiCad (the committed `.kicad_pcb`/gerbers are still rev A, unrouted for these taps).
 
 Placement tip from the brief: keep the sim's GP0 (RX) and GP1 (TX) traces apart with a
 ground trace between them, and keep each MAX485 close to its socket. Pour a solid ground
