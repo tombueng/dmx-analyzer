@@ -1,0 +1,29 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Check web UI embedded header is in sync
+        run: |
+          cp src/web_index.h /tmp/web_index.h.before
+          python3 gen_web.py
+          diff -u /tmp/web_index.h.before src/web_index.h
+
+      - name: Syntax-check generator scripts
+        run: python3 -m py_compile gen_web.py hardware/build_test_rig.py hardware/route_test_rig.py hardware/add_pin_silk.py hardware/gen_fab_test_rig.py
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build firmware (pico_plus_2w)
+        run: pio run -e pico_plus_2w

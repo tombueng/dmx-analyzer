@@ -138,6 +138,12 @@ wire the PCB to these):
 - Put a **GND pin next to each signal** if you can (or use a 2×7 with a full ground row) for clean
   scope grounding.
 
+**Analyzer taps (rev B generator):** RP2350 `GP5` (UART1 RX, ground-truth framing detector) and
+`GP13` (UART0 RX, controller RDM-reply capture) are brought out to a dedicated 3-pin header `J_AN`
+(`GP5 / GND / GP13`) in `build_test_rig.py` (J_PICOA pads 7 and 17). The committed rev A board and
+gerbers still leave them unrouted — fly-wire to Pico pins 7/17 + GND for rev A, or regenerate and
+route the board from the script for rev B.
+
 **DMX bus breakout (build it in):** bring BUS_A / BUS_B / GND out to real connectors so you can plug
 a **real RDM fixture** (validate the S3 against real hardware, not just the sim) or a scope/analyzer.
 ```

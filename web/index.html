@@ -352,7 +352,7 @@ table.fx td,table.fx th{padding:.35rem .6rem;font-size:.87rem}
       <span>Timing fuzz &amp; fault injection</span>
       <span class="badge text-bg-secondary" id="fz-state">idle</span></div>
       <div class="card-body">
-      <p class="text-secondary">Make the virtual fixtures misbehave like real "fixtures from hell" to stress the controller. These toggles map straight to the responder's fuzz engine (serial: f/drop/late/mute/csum). The point: heavy RDM should still finish with zero lost frames and no retries.</p>
+      <p class="text-secondary">Make the virtual fixtures misbehave like real "fixtures from hell" to stress the controller. These toggles map straight to the responder's fuzz engine (POST /api/fuzz: drop/late/badcsum/mute/runt/baud). The point: heavy RDM should still finish with zero lost frames and no retries.</p>
       <div class="row g-3">
         <div class="col-md-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" id="fz-late"><label class="form-check-label" for="fz-late">Late turnaround (near the 2 ms limit)</label></div></div>
         <div class="col-md-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" id="fz-runt"><label class="form-check-label" for="fz-runt">Runt / short breaks</label></div></div>
@@ -422,7 +422,9 @@ const SLOW_EVERY=15;               // status+fixtures every 15 ticks (~1.5 s)
 const CSS=(n)=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 
 // ---- API helpers (fall back to demo data if the device isn't reachable) ----
-async function api(path,opts){ const r=await fetch(path,Object.assign({cache:'no-store'},opts)); if(!r.ok) throw 0; return r.json(); }
+async function api(path,opts){ const o=opts||{};
+  const headers=Object.assign({'X-Requested-With':'dmx-analyzer'},o.headers||{});
+  const r=await fetch(path,Object.assign({cache:'no-store'},o,{headers})); if(!r.ok) throw 0; return r.json(); }
 function demoStatus(){DEMO=true; return {fw:'sim-dev',up:'0d 00:12:03',heap:181000,wifi:'LuxDMX-RDM-Sim',ip:'192.168.42.1',
   bus:{state:'idle'},fixtures:64,discovered:61,turnaround:250,verbose:false};}
 let demoT=0;
@@ -534,7 +536,7 @@ function clearCharts(){ Object.keys(series).forEach(k=>delete series[k]); drawAl
 // ---- log ----
 const LOGMAX=400; let logLines=[];
 function logAdd(cls,txt){ logLines.push({cls,txt}); if(logLines.length>LOGMAX) logLines.shift(); renderLog(); }
-function renderLog(){ const html=logLines.map(l=>'<div class="l '+l.cls+'">'+l.txt+'</div>').join('');
+function renderLog(){ const html=logLines.map(l=>'<div class="l '+esc(l.cls)+'">'+esc(l.txt)+'</div>').join('');
   ['#log','#log2'].forEach(id=>{const el=$(id); if(el){const atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-30; el.innerHTML=html; if(atBottom) el.scrollTop=el.scrollHeight;}});}
 function clearLog(){logLines=[];renderLog();}
 
@@ -730,7 +732,7 @@ const PID_NAMES={1:'DISC_UNIQUE_BRANCH',2:'DISC_MUTE',3:'DISC_UN_MUTE',0x50:'SUP
   0x60:'DEVICE_INFO',0x80:'DEVICE_MODEL_DESCRIPTION',0x81:'MANUFACTURER_LABEL',0xC0:'SOFTWARE_VERSION_LABEL',
   0xF0:'DMX_START_ADDRESS',0x1000:'IDENTIFY_DEVICE',0x200:'SENSOR_DEFINITION',0x201:'SENSOR_VALUE'};
 function pidName(p){ return PID_NAMES[p]||('PID 0x'+(p||0).toString(16).toUpperCase().padStart(4,'0')); }
-function esc(s){ return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function esc(s){ return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtT(ms){ const s=ms/1000, m=((s/60)|0)%60, ss=s%60;
   return String(m).padStart(2,'0')+':'+ss.toFixed(1).padStart(4,'0'); }
 function capCat(e){ return e.b?'bad':e.k===0?'dmx':(e.p===1||e.p===2||e.p===3)?'disc':'getset'; }
@@ -801,7 +803,7 @@ async function pollFast(){
   if(!s){ s=demoStatus(); }
   if(tick%SLOW_EVERY===0){ renderStatus(s); renderFixtures(cacheFx); if(activeTab==='set') loadWifi();
     const db=$('#dev-body');
-    if(m.devices&&m.devices.length){ db.innerHTML=m.devices.map(d=>'<tr><td class="mono">'+d.uid+'</td><td>'+(d.address||'—')+'</td><td>'+(d.model||'—')+'</td></tr>').join(''); } }
+    if(m.devices&&m.devices.length){ db.innerHTML=m.devices.map(d=>'<tr><td class="mono">'+esc(d.uid)+'</td><td>'+esc(d.address||'—')+'</td><td>'+esc(d.model||'—')+'</td></tr>').join(''); } }
   renderMetrics(s,m);
   drawAllCharts();
   $('#s-page').textContent=Math.round((performance.now()-pageT0)/1000)+'s';
